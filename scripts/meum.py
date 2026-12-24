@@ -7,9 +7,9 @@
   meum all           every repository below the projects folder that has uncommitted changes
   meum sessions      active sessions and the repositories they work in
   meum report        how often the hook ran, warned and stopped, and how long it took
-  meum hook          PreToolUse hook, called by Claude Code
+  meum hook          called by Claude Code before and after a tool call
 
-Standard library only. Never changes a repository and never uses the network. See README.md.
+Standard library only. Never changes a repository, never reads conversations, never uses the network. See README.md.
 """
 import argparse
 import hashlib
@@ -21,7 +21,6 @@ import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -29,18 +28,14 @@ HOME = Path.home()
 PROJECTS = Path(os.environ.get("MEUM_PROJECTS", HOME / "Projects")).expanduser()
 STATE = Path(os.environ.get("MEUM_STATE", HOME / ".local" / "state" / "meum")).expanduser()
 LOG = STATE / "log.jsonl"
-# Every profile (~/.claude, ~/.claude2 ...) works in the same repositories and writes to the same log.
-_CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude"))
-TRANSCRIPTS = sorted({d.resolve() for d in [_CONFIG / "projects", *HOME.glob(".claude*/projects")] if d.is_dir()})
 SELF = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
 DEPTH = 3                  # how deep below PROJECTS a repository may lie
-TAIL = 8_000_000           # bytes read from the end of a transcript for its title and the repositories it touched
-SLACK = 3                  # seconds between a logged call and the file's modification time
+SLACK = 3                  # seconds a logged time may differ from the file's modification time
 RESEND = 1800              # seconds in which a stopped command may be sent again
 KEEP_DAYS, LOG_LIMIT = 30, 5_000_000
-PATH_RE = re.compile(r"(?:~|" + re.escape(str(HOME)) + r")/[A-Za-z0-9._/-]+")
+WORD = re.compile(r"[^\s\"'`;&|<>(){}=,:]+")
 RISKY_GIT = re.compile(
     r"\bgit\s+(?:-C\s+\S+\s+)?(checkout(?=\s+(?:[^\s;&|.-]\S*\s+)?(?:--|\.(?:[\s;&|/]|$)))|restore\b"
     r"|stash(?!\s+(?:list|show))\b|reset\s+--hard|clean\s+(?:-\w+\s+)*(?:-\w*f\w*|--force)|add\s+(?:-A|--all|\.(?=\s|$|;|&)))")
@@ -52,9 +47,8 @@ SEPARATOR = re.compile(r"&&|\|\||;|\||\n")
 class Session:
     def __init__(self, sid):
         self.sid = sid
-        self.mtime = 0.0
         self.edits = []      # (absolute path, time)
-        self.repos = set()   # roots of the repositories it touched
+        self.repos = {}      # root of a repository -> last activity in it
 
     @property
     def me(self):
@@ -65,113 +59,43 @@ class Session:
         return self.sid[:8]
 
     @property
-    def title(self):
-        return _title(self.sid)
-
-
-def transcripts(pattern):
-    return [f for root in TRANSCRIPTS for f in root.glob(pattern)]
-
-
-def session_of(f):
-    """Session of a transcript. Subagents live in <session>/subagents/, those of workflows even deeper."""
-    parts = f.parts
-    return parts[parts.index("subagents") - 1] if "subagents" in parts else f.stem
-
-
-def tail_lines(f):
-    try:
-        with f.open("rb") as fh:
-            end = fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, end - TAIL))
-            lines = fh.read().split(b"\n")
-    except OSError:
-        return []
-    return lines[1:] if end > TAIL else lines   # the first line is cut
-
-
-@lru_cache(maxsize=None)
-def _title(sid):
-    title = ""
-    for f in transcripts(f"*/{sid}.jsonl"):
-        for line in tail_lines(f):
-            if b'Title"' not in line:
-                continue
-            try:
-                o = json.loads(line)
-            except ValueError:
-                continue
-            if o.get("type") == "custom-title" and o.get("customTitle"):
-                return o["customTitle"]
-            if o.get("type") == "ai-title":
-                title = o.get("aiTitle") or title
-    return title
-
-
-def parse_time(s, fallback):
-    try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
-    except (AttributeError, ValueError):
-        return fallback
+    def last(self):
+        return max(self.repos.values(), default=0)
 
 
 def load_edits(hours):
-    """Sessions with their Edit/Write calls, from meum's own log. It names the parent session of every call and has a few
-    MB; the transcripts can have several GB, which does not fit into a hook's time limit."""
+    """Sessions with the files they changed, from meum's own log. Subagents carry the ID of their parent session."""
     cutoff, sessions = time.time() - hours * 3600, {}
     for e in read_log():
-        if e.get("tool") in EDIT_TOOLS and e.get("file") and e.get("session") and e.get("ts", 0) >= cutoff:
-            sessions.setdefault(e["session"], Session(e["session"])).edits.append((e["file"], e["ts"]))
+        if not e.get("session") or e.get("ts", 0) < cutoff:
+            continue
+        files = e.get("files") or ({e["file"]: e["ts"]} if e.get("file") else {})
+        if files:
+            sessions.setdefault(e["session"], Session(e["session"])).edits.extend(files.items())
     return sessions
 
 
 def load_sessions(hours, active_min):
-    """load_edits plus activity and touched repositories, from the end of the transcripts that grew in the last
-    `active_min` minutes. Without a log: from all transcripts in the time window, including their edits."""
-    sessions, now = load_edits(hours), time.time()
-    with_edits = not LOG.is_file()
-    for f in transcripts("**/*.jsonl"):
-        try:
-            mt = f.stat().st_mtime
-        except OSError:
-            continue
-        if now - mt > max(hours * 3600, active_min * 60):
-            continue
-        s = sessions.setdefault(session_of(f), Session(session_of(f)))
-        s.mtime = max(s.mtime, mt)
-        if with_edits or now - mt < active_min * 60:
-            read_activity(f, s, mt, with_edits)
+    """load_edits plus the repositories each session worked in during the last `active_min` minutes."""
+    sessions = load_edits(hours)
+    for f in (STATE / "sessions").glob("*.json"):
+        repos = {r: ts for r, ts in read_state(f).items() if time.time() - ts < active_min * 60}
+        if repos:
+            sessions.setdefault(f.stem, Session(f.stem)).repos = repos
     return sessions
 
 
-def read_activity(f, s, last, with_edits):
-    for line in tail_lines(f):
-        if b'"tool_use"' not in line:
-            continue
-        try:
-            o = json.loads(line)
-        except ValueError:
-            continue
-        last = parse_time(o.get("timestamp"), last)
-        for c in blocks(o):
-            if c.get("type") != "tool_use":
-                continue
-            inp = c.get("input") or {}
-            if c.get("name") == "Bash":
-                for p in PATH_RE.findall(inp.get("command", "")):
-                    s.repos.add(enclosing_repo(clean_path(p)))
-            for key in ("file_path", "notebook_path", "path"):
-                if isinstance(inp.get(key), str):
-                    p = clean_path(inp[key])
-                    s.repos.add(enclosing_repo(p))
-                    if with_edits and c.get("name") in EDIT_TOOLS:
-                        s.edits.append((p, last))
-    s.repos.discard(None)
+def note_activity(repos):
+    """Remember that this session works in these repositories; at most one write per minute and repository."""
+    f, now = STATE / "sessions" / f"{safe(SELF)}.json", time.time()
+    known = read_state(f)
+    new = {r: now for r in repos if r and now - known.get(r, 0) > 60}
+    if new:
+        write_state(f, {**known, **new})
 
 
-def blocks(o):
-    content = (o.get("message") or {}).get("content")
-    return [c for c in content if isinstance(c, dict)] if isinstance(content, list) else []
+def safe(name):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
 
 
 def clean_path(p):
@@ -223,7 +147,7 @@ def ago(ts):
 
 
 def label(s):
-    return "me" if s.me else f'{s.short} "{(s.title or "untitled")[:48]}"'
+    return "me" if s.me else f"session {s.short}"
 
 
 def short_path(p):
@@ -340,12 +264,11 @@ def cmd_repo(args):
              if l.startswith("worktree ")][1:]
     if trees:
         print(f"  Worktrees: {', '.join(trees)}")
-    active = sorted((s for s in sessions.values() if not s.me and str(root) in s.repos
-                     and time.time() - s.mtime < args.active * 60), key=lambda s: -s.mtime)
+    active = [s for s in sessions.values() if not s.me and str(root) in s.repos]
     if active:
         print(f"  Active in the last {args.active} min:")
-        for s in active:
-            print(f"    {label(s)}, {ago(s.mtime)}")
+        for s in sorted(active, key=lambda s: -s.repos[str(root)]):
+            print(f"    {label(s)}, {ago(s.repos[str(root)])}")
     print()
     if others:
         print(f"CAREFUL  {len(others)} change(s) belong to {'; '.join(sorted({label(h[0]) for _, _, h in others}))}.")
@@ -365,13 +288,12 @@ def cmd_repo(args):
 
 def cmd_sessions(args):
     sessions = load_sessions(args.hours, args.active)
-    active = sorted((s for s in sessions.values() if time.time() - s.mtime < args.active * 60), key=lambda s: -s.mtime)
+    active = sorted((s for s in sessions.values() if s.repos), key=lambda s: -s.last)
     if not active:
         print(f"No session in the last {args.active} min.")
     for s in active:
         repos = sorted(short_path(r) for r in s.repos)
-        print(f"{s.short}  {ago(s.mtime):>12}  {(s.title or 'untitled')[:50]:<50}  {', '.join(repos[:5])}"
-              + (" ..." if len(repos) > 5 else "") + ("  <- me" if s.me else ""))
+        print(f"{s.short}  {ago(s.last):>12}  {', '.join(repos)}" + ("  <- me" if s.me else ""))
     return 0
 
 
@@ -388,8 +310,7 @@ def cmd_all(args):
         if not items:
             continue
         mine, others, unknown = classify(d, items, sessions)
-        active = [s.short for s in sessions.values() if not s.me and str(d) in s.repos
-                  and time.time() - s.mtime < args.active * 60]
+        active = [s.short for s in sessions.values() if not s.me and str(d) in s.repos]
         times = [m for m in (mtime(d / rel) for _, rel, _ in unknown) if m]
         text = f"{len(items):>3} open  mine {len(mine)}  others {len(others)}  unknown {len(unknown)}"
         text += f" (newest {ago(max(times))})" if times else ""
@@ -417,9 +338,9 @@ def cmd_report(args):
         return f"median {v[len(v) // 2]} ms, 95 % under {v[int(0.95 * (len(v) - 1))]} ms" if v else "none"
 
     count = Counter(e.get("result") for e in entries)
-    edits = [e for e in entries if e.get("tool") != "Bash"]
+    edits = [e for e in entries if e.get("tool") in EDIT_TOOLS]
     warned = [e for e in edits if str(e.get("result")).startswith("warn")]
-    risky = [e for e in entries if e.get("tool") == "Bash"]
+    risky = [e for e in entries if str(e.get("result")).startswith("git-")]
     print(f"Sessions:  {len({e.get('session') for e in entries})}")
     if edits:
         print(f"Edits:     {len(edits)} checked, {len(warned)} warned ({100 * len(warned) / len(edits):.1f} %); {times(edits)}")
@@ -455,6 +376,9 @@ def write_log(entry):
             new = LOG.with_suffix(f".{os.getpid()}")
             new.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in recent), encoding="utf-8")
             new.replace(LOG)
+            for f in [*(STATE / "sessions").glob("*.json"), *(STATE / "seen").glob("*.json")]:
+                if time.time() - f.stat().st_mtime > KEEP_DAYS * 86400:
+                    f.unlink()
         with LOG.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError as e:
@@ -471,7 +395,9 @@ def read_state(f):
 def write_state(f, data):
     try:
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        new = f.with_suffix(f".{os.getpid()}")
+        new.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        new.replace(f)
     except OSError as e:
         print(f"meum: cannot write {f}: {e}", file=sys.stderr)
 
@@ -490,7 +416,7 @@ def first_check(tool_use_id):
     except OSError:
         pass                                       # another hook is tidying up
     try:
-        (d / re.sub(r"[^A-Za-z0-9_-]", "_", tool_use_id)).open("x").close()
+        (d / safe(tool_use_id)).open("x").close()
     except FileExistsError:
         return False
     except OSError as e:
@@ -513,6 +439,7 @@ def check_edit(data, args):
     root = repo_root(os.path.dirname(path))
     if not root:
         return "no-git", extra, None
+    note_activity([str(root)])
     rel = os.path.relpath(os.path.realpath(path), root)
     if not (git(root, "status", "--porcelain=v1", "--", rel, timeout=5) or "").strip():
         return "clean", extra, None
@@ -522,15 +449,13 @@ def check_edit(data, args):
         return "mine", extra, None
     hit = last_editor(edits, path)
     other = bool(hit and not hit[0].me and hit[1] >= mt - SLACK)
-    if not other and changed_by_my_shell(path, root, mt):
-        return "mine-shell", extra, None
-    seen_file = STATE / "seen" / f"{re.sub(r'[^A-Za-z0-9_-]', '_', SELF)}.json"
+    seen_file = STATE / "seen" / f"{safe(SELF)}.json"
     seen = read_state(seen_file)
     if abs(seen.get(path, -1) - mt) < 0.001:
         return "repeated", extra, None             # this version of this file was already reported to this session
     write_state(seen_file, {**seen, path: mt})
     if other:
-        result, who = "warn-other", f"session {label(hit[0])}, {ago(hit[1])}"
+        result, who = "warn-other", f"{label(hit[0])}, {ago(hit[1])}"
         tip = "Ask the owner or work in a git worktree."
     elif mine is not None:
         result, who = "warn-after-me", f"someone after my last edit (shell, person or other session), {ago(mt)}"
@@ -541,45 +466,31 @@ def check_edit(data, args):
     return result, extra, f"meum: {rel} in {root.name} has uncommitted changes that are not mine: {who}. {tip}"
 
 
-def changed_by_my_shell(path, root, mt):
-    """Does the last change (mt) fall into one of my Bash commands that names the file? A command counts from its start to
-    its result; it names the file by full or repository path or, from 6 characters on, by file name."""
-    base = os.path.basename(path)
-    names = [path, os.path.relpath(path, root)] + ([base] if len(base) >= 6 else [])
-    raw_names = {json.dumps(n, ensure_ascii=a)[1:-1].encode() for n in names for a in (True, False)}
-    for f in transcripts(f"*/{SELF}.jsonl") + transcripts(f"*/{SELF}/subagents/**/*.jsonl"):
-        pending, last = {}, 0.0
-        try:
-            st = f.stat()
-            if st.st_mtime < mt - SLACK or getattr(st, "st_birthtime", 0) > mt + SLACK:
-                continue                               # ended before or began after the change
-            raw = f.read_bytes()
-        except OSError:
-            continue
-        if not any(n in raw for n in raw_names):
-            continue
-        for line in raw.split(b"\n"):
-            use = b'"tool_use"' in line and b'"Bash"' in line and any(n in line for n in raw_names)
-            result = bool(pending) and b'"tool_result"' in line and any(i.encode() in line for i in pending)
-            if not (use or result):
-                continue
-            try:
-                o = json.loads(line)
-            except ValueError:
-                continue
-            last = parse_time(o.get("timestamp"), last)
-            for c in blocks(o):
-                if c.get("type") == "tool_use" and c.get("name") == "Bash":
-                    if any(n in (c.get("input") or {}).get("command", "") for n in names):
-                        pending[c.get("id") or ""] = last
-                elif c.get("type") == "tool_result" and c.get("tool_use_id") in pending:
-                    if "running in background" in json.dumps(c.get("content"), ensure_ascii=False):
-                        continue                       # still running, counts until now
-                    if pending.pop(c["tool_use_id"]) - SLACK <= mt <= last + SLACK:
-                        return True
-        if any(start - SLACK <= mt for start in pending.values()):
-            return True
-    return False
+def shell_changes(data):
+    """Files that my finished shell command changed, {path: time}, and the repositories it worked in. Claude Code lists
+    changed files only in some modes, so files named in the command count too if they changed while it ran."""
+    cmd, cwd = (data.get("tool_input") or {}).get("command", ""), data.get("cwd") or os.getcwd()
+    now = time.time()
+    begin = now - data.get("duration_ms", 0) / 1000 - SLACK
+    response = data.get("tool_response")
+    diff = (response.get("bashEditDiff") if isinstance(response, dict) else None) or {}
+    words = [w for w in dict.fromkeys(WORD.findall(cmd)) if len(w) < 1000][:1500]
+    absolute = {clean_path(w) for w in words if w.startswith(("/", "~/"))}
+    folders = {cwd, *(p for p in absolute if os.path.isdir(p))}
+    folders |= {d for d in (os.path.normpath(os.path.join(cwd, w)) for w in words) if os.path.isdir(d)}
+    named = absolute | {os.path.normpath(os.path.join(d, w)) for d in list(folders)[:20] for w in words}
+    files = {p: now for p in diff.get("deletedFiles") or [] if mtime(p) is None}
+    for p in named | set(diff.get("changedFiles") or []):
+        mt = mtime(p)
+        if mt and mt >= begin and os.path.isfile(p):
+            files[p] = mt
+    if files:                                          # what another session wrote at the same time stays theirs
+        for s in load_edits(1).values():
+            if not s.me:
+                for p, ts in s.edits:
+                    if ts >= begin:
+                        files.pop(p, None)
+    return files, {enclosing_repo(p) for p in {cwd, *absolute, *files}}
 
 
 def git_folder(cmd, m, cwd):
@@ -657,6 +568,14 @@ def cmd_hook(args):
     except ValueError:
         return 0
     bash = data.get("tool_name") == "Bash"
+    if str(data.get("hook_event_name")).startswith("PostToolUse"):
+        SELF = data.get("session_id") or SELF
+        files, repos = shell_changes(data) if bash else ({}, ())
+        note_activity(repos)
+        if files:
+            write_log({"ts": round(start, 3), "session": SELF, "tool": "Bash", "files": files, "result": "changed",
+                       "ms": int((time.time() - start) * 1000)})
+        return 0
     matches = list(RISKY_GIT.finditer((data.get("tool_input") or {}).get("command", ""))) if bash else []
     if (bash and not matches) or not first_check(data.get("tool_use_id")):
         return 0

@@ -6,7 +6,6 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 
 MEUM = Path(__file__).resolve().parent.parent / "scripts" / "meum.py"
@@ -19,8 +18,6 @@ class Meum(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.projects = self.home / "Projects"
-        self.transcripts = self.home / ".claude" / "projects" / "p"
-        self.transcripts.mkdir(parents=True)
         self.log = self.home / ".local" / "state" / "meum" / "log.jsonl"
         self.calls = 0
         self.app = self.repo("apps/shop")
@@ -58,12 +55,16 @@ class Meum(unittest.TestCase):
     def bash(self, command, **kw):
         return self.hook("Bash", {"command": command}, **kw)
 
-    def transcript(self, where, name, inp):
-        f = self.transcripts / where
-        f.parent.mkdir(parents=True, exist_ok=True)
-        with f.open("a") as fh:
-            fh.write(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "message": {"content": [
-                {"type": "tool_use", "name": name, "id": "x", "input": inp}]}}) + "\n")
+    def shell(self, command, change=None, sid=ME, ms=0, event="PostToolUse", **response):
+        """A session's shell command changes something; then the hook runs."""
+        if change:
+            change()
+        self.meum("hook", sid=sid, stdin=json.dumps(
+            {"hook_event_name": event, "tool_name": "Bash", "tool_input": {"command": command}, "session_id": sid,
+             "duration_ms": ms, "cwd": str(self.app), "tool_response": response}))
+
+    def write(self):
+        self.file.write_text("by a shell command")
 
     # --- edits
     def test_my_own_change_is_silent(self):
@@ -80,10 +81,33 @@ class Meum(unittest.TestCase):
         self.file.write_text("new")
         self.assertIn("unknown origin", self.edit()["additionalContext"])
 
-    def test_shell_command_of_my_workflow_agent_is_mine(self):
-        self.transcript(f"{ME}/subagents/workflows/wf_1/agent-a.jsonl", "Bash", {"command": f"sed -i x {self.file}"})
-        self.file.write_text("new")
+    def test_file_changed_by_my_shell_command_is_mine(self):
+        for command in (f"sed -i x {self.file}", "sed -i x a.txt", f"cd {self.app.parent} && sed -i x shop/a.txt",
+                        f"cd {self.app.parent}; cd shop && echo x >a.txt"):
+            with self.subTest(command):
+                self.log.unlink(missing_ok=True)
+                self.shell(command, self.write)
+                self.assertIsNone(self.bash("git add -A"))
+
+    def test_failed_shell_command_counts_too(self):
+        self.shell("sed -i x a.txt; false", self.write, event="PostToolUseFailure")
         self.assertIsNone(self.edit())
+
+    def test_files_listed_by_claude_code_are_mine(self):
+        self.shell("make format", self.write, bashEditDiff={"changedFiles": [str(self.file)]})
+        self.assertIsNone(self.edit())
+
+    def test_reading_a_foreign_file_does_not_make_it_mine(self):
+        self.write()
+        past = time.time() - 60
+        os.utime(self.file, (past, past))
+        self.shell("cat a.txt", ms=2000)
+        self.assertIn("unknown origin", self.edit()["additionalContext"])
+
+    def test_shell_command_does_not_take_over_a_parallel_edit(self):
+        self.edit(OTHER)
+        self.shell("make format", ms=5000, bashEditDiff={"changedFiles": [str(self.file)]})
+        self.assertIn("22222222", self.edit()["additionalContext"])
 
     # --- risky git commands
     def test_stops_once_then_lets_the_same_command_pass(self):
@@ -141,8 +165,10 @@ class Meum(unittest.TestCase):
 
     def test_log_keeps_neither_commands_nor_content(self):
         self.file.write_text("new")
-        self.bash("git add -A # private words")
-        self.assertNotIn("private", self.log.read_text())
+        self.bash("git add -A # zebra words")
+        self.shell("echo zebra words", stdout="zebra")
+        for f in self.log.parent.rglob("*.*"):
+            self.assertNotIn("zebra", f.read_text())
 
     def test_long_log_is_trimmed(self):
         self.edit(OTHER)
@@ -166,21 +192,12 @@ class Meum(unittest.TestCase):
         self.assertTrue(self.meum("shop").startswith(f"{self.app}  ["))
 
     def test_active_session_is_shown_only_for_its_repository(self):
-        clean = self.repo("apps/clean")
-        self.transcript(f"{OTHER}.jsonl", "Bash", {"command": f"cd {clean} && ls"})
+        clean, idle = self.repo("apps/clean"), self.repo("apps/idle")
+        self.shell(f"cd {clean} && ls", sid=OTHER)
         self.assertIn("22222222", self.meum("clean"))
-        self.assertIn("FREE", self.meum("shop"))
+        self.assertIn("FREE", self.meum("idle"))
         self.assertIn("apps/clean", self.meum("sessions"))
-
-    def test_session_of_a_second_profile_is_seen(self):
-        self.transcripts = self.home / ".claude2" / "projects" / "p"
-        self.transcript(f"{OTHER}.jsonl", "Bash", {"command": f"cd {self.app} && ls"})
-        self.assertIn("22222222", self.meum("shop"))
-
-    def test_without_a_log_the_transcripts_count(self):
-        self.transcript(f"{OTHER}.jsonl", "Edit", {"file_path": str(self.file)})
-        self.file.write_text("new")
-        self.assertIn("OTHER SESSIONS (1)", self.meum("shop"))
+        self.assertTrue(idle.exists())
 
     def test_report_counts_results(self):
         self.assertIn("No hook calls", self.meum("report"))

@@ -1,7 +1,7 @@
 {
   "name": "meum",
   "displayName": "Meum",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Whose change is this? For everyone who runs several Claude Code sessions in the same repositories: warns before Claude edits another session's uncommitted work and stops risky git commands once.",
   "author": { "name": "grundhofer" },
   "homepage": "https://github.com/grundhofer/meum",
