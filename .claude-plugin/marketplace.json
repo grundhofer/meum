@@ -1,11 +1,12 @@
 {
   "name": "meum",
+  "description": "Meum, the plugin that knows whose uncommitted change this is.",
   "owner": { "name": "grundhofer" },
   "plugins": [
     {
       "name": "meum",
       "source": "./",
-      "description": "Wem gehört diese Änderung? Warnt vor fremder Arbeit in geteilten Repos und stoppt riskante git-Befehle einmal."
+      "description": "Warns before Claude edits another session's uncommitted work and stops risky git commands once."
     }
   ]
 }

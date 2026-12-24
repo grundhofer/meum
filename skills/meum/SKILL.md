@@ -1,18 +1,19 @@
 ---
 name: meum
-description: Zeigt, wem offene Änderungen in einem Git-Repo gehören und welche Claude-Sitzungen gerade darin arbeiten. Verwenden vor dem Schreiben, Stagen oder Aufräumen in einem Repo, das mehrere Sitzungen teilen, nach einer Meldung „meum: …“ und bei Fragen wie „wer arbeitet gerade woran?“.
+description: Shows whose uncommitted changes are in a git repository and which Claude Code sessions are working in it. Use before writing, staging or cleaning up in a repository that several sessions share, after a message that starts with "meum:", and for questions such as "who is working on what right now?".
 ---
 
-# meum
+# Whose change is this?
 
 ```
-meum <pfad|name>   offene Änderungen nach Besitzer, aktive Sitzungen, Urteil FREI / UNKLAR / VORSICHT
-meum alle          alle Repos mit offenen Änderungen
-meum sitzungen     aktive Sitzungen und ihre Repos
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/meum.py" <path or name>   changes by owner, active sessions, verdict
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/meum.py" all              every repository with uncommitted changes
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/meum.py" sessions         active sessions and their repositories
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/meum.py" report           how often the hook warned and stopped
 ```
 
-- **FREI:** arbeiten.
-- **UNKLAR oder VORSICHT:** Änderungen erhalten. Nur eigene Dateien per Pfad stagen; kein `stash`, `reset --hard`,
-  `checkout --`, `clean` oder `add -A`. Besser in einem `git worktree` arbeiten oder die andere Sitzung fragen.
-- **Gestoppter git-Befehl:** erst prüfen, wem die genannten Dateien gehören. Denselben Befehl nur dann unverändert
-  wiederholen, wenn er diese Änderungen wirklich treffen soll.
+- **FREE:** go ahead.
+- **UNCLEAR or CAREFUL:** keep the changes. Stage only your own files by path; no `stash`, `reset --hard`,
+  `checkout --`, `clean` or `add -A`. Better: work in a `git worktree`, or ask the other session or the user.
+- **A stopped git command:** find out whose files the message names. Send the same command again only if it is meant to
+  include them.

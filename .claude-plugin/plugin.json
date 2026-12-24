@@ -1,8 +1,11 @@
 {
   "name": "meum",
-  "displayName": "meum",
-  "version": "1.0.0",
-  "description": "Wem gehört diese Änderung? Warnt vor fremder Arbeit in geteilten Repos und stoppt riskante git-Befehle einmal.",
+  "displayName": "Meum",
+  "version": "2.0.0",
+  "description": "Whose change is this? For everyone who runs several Claude Code sessions in the same repositories: warns before Claude edits another session's uncommitted work and stops risky git commands once.",
   "author": { "name": "grundhofer" },
-  "repository": "https://github.com/grundhofer/meum"
+  "homepage": "https://github.com/grundhofer/meum",
+  "repository": "https://github.com/grundhofer/meum",
+  "license": "GPL-3.0-only",
+  "keywords": ["git", "parallel-sessions", "uncommitted-changes", "safety", "hooks"]
 }

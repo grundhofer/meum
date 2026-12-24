@@ -1,4 +1,4 @@
-"""python3 -m unittest discover tests — ruft bin/meum wie Claude Code auf, mit eigenem HOME."""
+"""python3 -m unittest discover tests: calls meum.py the way Claude Code does, with a HOME of its own."""
 import json
 import os
 import subprocess
@@ -9,8 +9,8 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-MEUM = Path(__file__).resolve().parent.parent / "bin" / "meum"
-ICH, ANDERE = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+MEUM = Path(__file__).resolve().parent.parent / "scripts" / "meum.py"
+ME, OTHER = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 
 
 class Meum(unittest.TestCase):
@@ -19,133 +19,174 @@ class Meum(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.projects = self.home / "Projects"
-        self.logs = self.home / ".claude" / "projects" / "p"
-        self.logs.mkdir(parents=True)
-        self.app = self.repo("android-apps/hausakte")
+        self.transcripts = self.home / ".claude" / "projects" / "p"
+        self.transcripts.mkdir(parents=True)
+        self.log = self.home / ".local" / "state" / "meum" / "log.jsonl"
+        self.calls = 0
+        self.app = self.repo("apps/shop")
+        self.file = self.app / "a.txt"
 
     def repo(self, name):
         d = self.projects / name
         d.mkdir(parents=True)
-        (d / "a.txt").write_text("alt")
+        (d / "a.txt").write_text("old")
         for c in (["init", "-q"], ["add", "a.txt"],
                   ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x"]):
             subprocess.run(["git", "-C", str(d), *c], check=True)
         return d
 
-    def run_meum(self, *args, stdin=None, sid=ICH):
+    def meum(self, *args, stdin=None, sid=ME):
         env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "CLAUDE_CODE_SESSION_ID": sid}
         r = subprocess.run([sys.executable, str(MEUM), *args], input=stdin, env=env, cwd=self.home,
                            capture_output=True, text=True)
         self.assertEqual(r.stderr, "")
         return r.stdout
 
-    def hook(self, tool, inp, sid=ICH, tid=None):
-        self.calls = getattr(self, "calls", 0) + 1
-        tid = tid or f"aufruf{self.calls}"
-        out = self.run_meum("hook", "--modus", "stoppen", sid=sid, stdin=json.dumps(
-            {"tool_name": tool, "tool_input": inp, "session_id": sid, "tool_use_id": tid, "cwd": str(self.app)}))
+    def hook(self, tool, inp, sid=ME, call=None):
+        self.calls += 1
+        out = self.meum("hook", sid=sid, stdin=json.dumps(
+            {"tool_name": tool, "tool_input": inp, "session_id": sid, "tool_use_id": call or f"call{self.calls}",
+             "cwd": str(self.app)}))
         return json.loads(out)["hookSpecificOutput"] if out else None
 
-    def edit(self, sid, path, tid):
-        """Eine Sitzung ändert eine Datei: erst läuft der Hook, dann entsteht der neue Stand."""
-        out = self.hook("Edit", {"file_path": str(path)}, sid, tid)
-        path.write_text(tid)
+    def edit(self, sid=ME):
+        """A session edits the file: first the hook runs, then the new version is written."""
+        out = self.hook("Edit", {"file_path": str(self.file)}, sid)
+        self.file.write_text(f"version {self.calls}")
         return out
 
-    def log(self, where, name, inp, tid="x", ts=None):
-        f = self.logs / where
+    def bash(self, command, **kw):
+        return self.hook("Bash", {"command": command}, **kw)
+
+    def transcript(self, where, name, inp):
+        f = self.transcripts / where
         f.parent.mkdir(parents=True, exist_ok=True)
-        when = datetime.fromtimestamp(ts or time.time(), timezone.utc).isoformat()
         with f.open("a") as fh:
-            fh.write(json.dumps({"timestamp": when, "message": {"content": [
-                {"type": "tool_use", "name": name, "id": tid, "input": inp}]}}) + "\n")
+            fh.write(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "message": {"content": [
+                {"type": "tool_use", "name": name, "id": "x", "input": inp}]}}) + "\n")
 
-    def test_eigene_aenderung_ist_stumm(self):
-        self.edit(ICH, self.app / "a.txt", "t1")
-        self.assertIsNone(self.edit(ICH, self.app / "a.txt", "t2"))
+    # --- edits
+    def test_my_own_change_is_silent(self):
+        self.edit()
+        self.assertIsNone(self.edit())
 
-    def test_fremde_aenderung_warnt(self):
-        self.edit(ANDERE, self.app / "a.txt", "t1")
-        out = self.edit(ICH, self.app / "a.txt", "t2")
-        self.assertIn("Sitzung 22222222", out["additionalContext"])
+    def test_change_of_another_session_warns_once(self):
+        self.edit(OTHER)
+        call = {"file_path": str(self.file)}
+        self.assertIn("session 22222222", self.hook("Edit", call)["additionalContext"])
+        self.assertIsNone(self.hook("Edit", call))
 
-    def test_unbekannte_aenderung_warnt(self):
-        (self.app / "a.txt").write_text("neu")
-        self.assertIn("unbekannter Herkunft", self.edit(ICH, self.app / "a.txt", "t1")["additionalContext"])
+    def test_change_of_unknown_origin_warns(self):
+        self.file.write_text("new")
+        self.assertIn("unknown origin", self.edit()["additionalContext"])
 
-    def test_bash_eines_workflow_helfers_gehoert_mir(self):
-        self.log(f"{ICH}/subagents/workflows/wf_1/agent-a.jsonl", "Bash",
-                 {"command": f"sed -i x {self.app}/a.txt"})
-        (self.app / "a.txt").write_text("neu")
-        self.assertIsNone(self.edit(ICH, self.app / "a.txt", "t1"))
+    def test_shell_command_of_my_workflow_agent_is_mine(self):
+        self.transcript(f"{ME}/subagents/workflows/wf_1/agent-a.jsonl", "Bash", {"command": f"sed -i x {self.file}"})
+        self.file.write_text("new")
+        self.assertIsNone(self.edit())
 
-    def test_git_bremse_stoppt_einmal(self):
-        self.edit(ANDERE, self.app / "a.txt", "t1")
-        cmd = {"command": f"git -C {self.app} add -A"}
-        self.assertEqual(self.hook("Bash", cmd)["permissionDecision"], "deny")
-        self.assertIsNone(self.hook("Bash", cmd))
-        self.assertEqual(self.hook("Bash", cmd)["permissionDecision"], "deny")
+    # --- risky git commands
+    def test_stops_once_then_lets_the_same_command_pass(self):
+        self.edit(OTHER)
+        command = f"git -C {self.app} add -A"
+        self.assertEqual(self.bash(command)["permissionDecision"], "deny")
+        self.assertIsNone(self.bash(command))
+        self.assertEqual(self.bash(command)["permissionDecision"], "deny")
 
-    def test_doppelter_hook_prueft_einen_aufruf_nur_einmal(self):
-        (self.app / "a.txt").write_text("neu")
-        cmd = {"command": f"git -C {self.app} add -A"}
-        self.assertEqual(self.hook("Bash", cmd, tid="x1")["permissionDecision"], "deny")
-        self.assertIsNone(self.hook("Bash", cmd, tid="x1"))
-        self.assertIsNone(self.hook("Bash", cmd, tid="x2"))    # bewusst wiederholt: beide lassen durch
-        self.assertIsNone(self.hook("Bash", cmd, tid="x2"))
+    def test_every_risky_command_is_stopped(self):
+        self.file.write_text("new")
+        for command in ("git add .", "git add --all", "git stash", "git stash push -u", "git reset --hard",
+                        "git checkout -- a.txt", "git checkout .", "git restore a.txt", f"cd {self.app}; git add -A",
+                        "git checkout HEAD -- a.txt", "git checkout HEAD .", "git restore -s HEAD .",
+                        "git stash push -m 'some text'", "git stash save text", "git stash push a.txt"):
+            with self.subTest(command):
+                self.assertEqual(self.bash(command)["permissionDecision"], "deny")
+        (self.app / "b.txt").write_text("untracked")
+        for command in ("git clean -fd", "git clean -d -f", "git clean --force"):
+            with self.subTest(command):
+                self.assertEqual(self.bash(command)["permissionDecision"], "deny")
 
-    def test_hook_auch_neben_einem_ordner_namens_hook(self):
+    def test_harmless_commands_pass(self):
+        self.file.write_text("new")
+        for command in ("git status", "git add a.txt", "git stash list", "git stash pop", "git restore --staged a.txt",
+                        "git restore b.txt", "git clean -fd", "git clean -n", "git checkout main",
+                        "git checkout -b new", "git checkout HEAD -- b.txt", "git stash push b.txt", "echo git"):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command))
+
+    def test_my_own_changes_pass(self):
+        self.edit()
+        self.assertIsNone(self.bash(f"cd {self.app} && git add ."))
+
+    def test_refused_edit_does_not_make_the_file_mine(self):
+        self.edit(OTHER)
+        past = time.time() - 60
+        os.utime(self.file, (past, past))
+        entry = json.loads(self.log.read_text())
+        self.log.write_text(json.dumps({**entry, "ts": past}) + "\n")
+        self.hook("Edit", {"file_path": str(self.file)})       # nobody writes afterwards
+        self.assertIn("22222222", self.bash("git add -A")["permissionDecisionReason"])
+
+    def test_two_hooks_check_a_call_only_once(self):
+        self.file.write_text("new")
+        self.assertEqual(self.bash("git add -A", call="x1")["permissionDecision"], "deny")
+        self.assertIsNone(self.bash("git add -A", call="x1"))
+        self.assertIsNone(self.bash("git add -A", call="x2"))   # sent again: both let it pass
+        self.assertIsNone(self.bash("git add -A", call="x2"))
+
+    def test_hook_works_beside_a_folder_named_hook(self):
         (self.home / "hook").mkdir()
-        (self.app / "a.txt").write_text("neu")
-        self.assertIsNotNone(self.hook("Bash", {"command": f"git -C {self.app} add -A"}))
+        self.file.write_text("new")
+        self.assertIsNotNone(self.bash("git add -A"))
 
-    def test_git_bremse_stoppt_unbekanntes(self):
-        (self.app / "a.txt").write_text("neu")
-        self.assertEqual(self.hook("Bash", {"command": "git checkout -- a.txt"})["permissionDecision"], "deny")
+    def test_log_keeps_neither_commands_nor_content(self):
+        self.file.write_text("new")
+        self.bash("git add -A # private words")
+        self.assertNotIn("private", self.log.read_text())
 
-    def test_abgelehnter_versuch_macht_die_datei_nicht_zu_meiner(self):
-        self.edit(ANDERE, self.app / "a.txt", "t1")
-        alt = time.time() - 60
-        os.utime(self.app / "a.txt", (alt, alt))
-        state = self.home / ".local/state/meum/hook.jsonl"
-        e = json.loads(state.read_text())
-        state.write_text(json.dumps({**e, "ts": alt}) + "\n")
-        self.hook("Edit", {"file_path": str(self.app / "a.txt")}, ICH, "t2")   # danach schreibt niemand
-        out = self.hook("Bash", {"command": f"git -C {self.app} add -A"})
-        self.assertEqual(out["permissionDecision"], "deny")
-        self.assertIn("22222222", out["permissionDecisionReason"])
+    def test_long_log_is_trimmed(self):
+        self.edit(OTHER)
+        old = json.dumps({"ts": 1, "session": OTHER, "tool": "Edit", "file": "/x" + "y" * 1000}) + "\n"
+        self.log.write_text(old * 5200 + self.log.read_text())
+        self.edit()
+        self.assertLess(self.log.stat().st_size, 2000)
+        self.assertIn(str(self.file), self.log.read_text())
 
-    def test_sitzung_im_zweiten_profil_wird_gesehen(self):
-        self.logs = self.home / ".claude2" / "projects" / "p"
-        self.log(f"{ANDERE}.jsonl", "Bash", {"command": f"cd {self.app} && ls"})
-        self.assertIn("22222222", self.run_meum("hausakte"))
+    # --- overview
+    def test_all_finds_repositories_in_subfolders(self):
+        self.file.write_text("new")
+        self.repo("apps/clean")
+        out = self.meum("all")
+        self.assertIn("apps/shop", out)
+        self.assertNotIn("apps/clean", out)
 
-    def test_git_bremse_laesst_eigenes_durch(self):
-        self.edit(ICH, self.app / "a.txt", "t1")
-        self.assertIsNone(self.hook("Bash", {"command": f"cd {self.app} && git add ."}))
+    def test_name_alone_finds_the_clone_before_its_worktree(self):
+        tree = self.projects / "a-worktrees" / "shop"
+        subprocess.run(["git", "-C", str(self.app), "worktree", "add", "-q", str(tree)], check=True)
+        self.assertTrue(self.meum("shop").startswith(f"{self.app}  ["))
 
-    def test_alle_findet_apps_im_sammelordner(self):
-        (self.app / "a.txt").write_text("neu")
-        self.repo("android-apps/schlaf")
-        out = self.run_meum("alle")
-        self.assertIn("android-apps/hausakte", out)
-        self.assertNotIn("schlaf", out)
+    def test_active_session_is_shown_only_for_its_repository(self):
+        clean = self.repo("apps/clean")
+        self.transcript(f"{OTHER}.jsonl", "Bash", {"command": f"cd {clean} && ls"})
+        self.assertIn("22222222", self.meum("clean"))
+        self.assertIn("FREE", self.meum("shop"))
+        self.assertIn("apps/clean", self.meum("sessions"))
 
-    def test_name_allein_findet_den_klon_vor_dem_worktree(self):
-        wt = self.projects / "a-worktrees" / "hausakte"
-        subprocess.run(["git", "-C", str(self.app), "worktree", "add", "-q", str(wt)], check=True)
-        self.assertIn(f"■ {self.app} ", self.run_meum("hausakte"))
+    def test_session_of_a_second_profile_is_seen(self):
+        self.transcripts = self.home / ".claude2" / "projects" / "p"
+        self.transcript(f"{OTHER}.jsonl", "Bash", {"command": f"cd {self.app} && ls"})
+        self.assertIn("22222222", self.meum("shop"))
 
-    def test_aktive_sitzung_nur_bei_ihrer_app(self):
-        schlaf = self.repo("android-apps/schlaf")
-        self.log(f"{ANDERE}.jsonl", "Bash", {"command": f"cd {schlaf} && ls"})
-        self.assertIn("22222222", self.run_meum("schlaf"))
-        self.assertNotIn("22222222", self.run_meum("hausakte"))
+    def test_without_a_log_the_transcripts_count(self):
+        self.transcript(f"{OTHER}.jsonl", "Edit", {"file_path": str(self.file)})
+        self.file.write_text("new")
+        self.assertIn("OTHER SESSIONS (1)", self.meum("shop"))
 
-    def test_ohne_hook_protokoll_zaehlen_die_sitzungsprotokolle(self):
-        self.log(f"{ANDERE}.jsonl", "Edit", {"file_path": str(self.app / "a.txt")})
-        (self.app / "a.txt").write_text("neu")
-        self.assertIn("FREMD (1)", self.run_meum("hausakte"))
+    def test_report_counts_results(self):
+        self.assertIn("No hook calls", self.meum("report"))
+        self.edit(OTHER)
+        self.edit()
+        self.assertIn("2 checked, 1 warned", self.meum("report"))
 
 
 if __name__ == "__main__":
