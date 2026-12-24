@@ -1,0 +1,1045 @@
+#!/usr/bin/env python3
+"""meum — Lagebild vor dem Schreiben in ein Repo.
+
+Verbindet `git status` mit den Claude-Code-Sitzungsprotokollen, damit eine
+Sitzung weiß, WEM die offenen Änderungen gehören, bevor sie etwas anfasst.
+
+  meum [PFAD]          Repo-Lagebild + Urteil (FREI / UNKLAR / VORSICHT)
+  meum sitzungen       aktive Sitzungen, Titel, berührte Repos
+  meum alle            alle Repos unter ~/Projects mit offenen Änderungen
+  meum gedaechtnis     Memory-Ordner prüfen (Index, Frontmatter, Pfade, Links)
+  meum hook            PreToolUse-Hook (Edit/Write): warnt nur bei fremden/unklaren
+                       offenen Änderungen an der Zieldatei, sonst stumm; protokolliert
+                       jeden Aufruf nach ~/.local/state/meum/hook.jsonl
+                       Für Bash: prüft nur riskante git-Befehle (add -A, stash, reset --hard,
+                       checkout --, restore, clean -f); --modus warnen|stoppen
+  meum bilanz          Auswertung: Kosten, Präzision, Wirkung, Lücke (--tage 14)
+
+Nur Standardbibliothek. Liest, schreibt nichts. Hook-Einrichtung: README.md.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+
+HOME = Path.home()
+PROJECTS = Path(os.environ.get("MEUM_PROJECTS", HOME / "Projects"))
+LOGS = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")) / "projects"
+# Weitere Profile (~/.claude2 …) arbeiten in denselben Repos und schreiben ins selbe Hook-Protokoll.
+LOG_ROOTS = sorted({d.resolve() for d in [LOGS, *HOME.glob(".claude*/projects")] if d.is_dir()})
+STATE = Path(os.environ.get("MEUM_STATE", HOME / ".local" / "state" / "meum"))
+HOOKLOG = STATE / "hook.jsonl"
+SELF = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+EDIT_TOOLS = {"Edit", "Write", "NotebookEdit", "MultiEdit"}
+DEPTH = 3   # so tief unter PROJECTS dürfen Repos liegen, z. B. android-apps/<app> oder sebaro-v5/apps/<app>
+_SHORT = "~/" + str(PROJECTS.relative_to(HOME)) if HOME in PROJECTS.parents else str(PROJECTS)
+PATH_RE = re.compile(r"(?:" + re.escape(_SHORT) + "|" + re.escape(str(PROJECTS)) + r")/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,"
+                     + str(DEPTH - 1) + "})")
+
+
+# ---------------------------------------------------------------- Sitzungen
+class Session:
+    def __init__(self, sid):
+        self.sid = sid
+        self.mtime = 0.0
+        self.edits = []      # (abs_path, ts_epoch)
+        self.repos = set()   # Repos relativ zu PROJECTS, siehe _repo_of
+
+    @property
+    def title(self):
+        return _title(self.sid)
+
+    @property
+    def short(self):
+        return self.sid[:8]
+
+    @property
+    def me(self):
+        return bool(SELF) and self.sid == SELF
+
+
+def _ts(s, fallback):
+    if not s:
+        return fallback
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return fallback
+
+
+@lru_cache(maxsize=None)
+def _nearest_repo(parts):
+    """Oberster Ordner mit .git entlang `parts`, relativ zu PROJECTS; None, wenn keiner eines hat."""
+    for n in range(1, len(parts) + 1):
+        if (PROJECTS.joinpath(*parts[:n]) / ".git").exists():
+            return "/".join(parts[:n])
+    return None
+
+
+def all_repos():
+    """Alle Repos bis DEPTH Ebenen unter PROJECTS; in ein gefundenes Repo wird nicht hineingesehen."""
+    out, level = [], [PROJECTS]
+    for _ in range(DEPTH):
+        below = []
+        for d in level:
+            try:
+                subs = [Path(e.path) for e in os.scandir(d) if e.is_dir(follow_symlinks=False)
+                        and not e.name.startswith(".") and e.name != "node_modules"]
+            except OSError:
+                continue
+            for s in subs:
+                (out if (s / ".git").exists() else below).append(s)
+        level = below
+    return sorted(out)
+
+
+def _repo_of(path):
+    try:
+        rel = Path(path).relative_to(PROJECTS)
+    except ValueError:
+        return None
+    if not rel.parts:
+        return None
+    found = _nearest_repo(rel.parts[:DEPTH])
+    if found:
+        return found
+    if rel.parts[0].startswith(".") and len(rel.parts) > 1:   # z. B. .worktrees/<name>
+        return "/".join(rel.parts[:2])
+    return rel.parts[0]
+
+
+def repo_key(root):
+    try:
+        return str(Path(root).relative_to(PROJECTS))
+    except ValueError:
+        return Path(root).name
+
+
+def logs(pattern):
+    return [f for root in LOG_ROOTS for f in root.glob(pattern)]
+
+
+def _sid_of(f):
+    """Sitzung eines Protokolls. Helfer liegen in <sitzung>/subagents/, die von Workflows noch tiefer."""
+    parts = f.parts
+    return parts[parts.index("subagents") - 1] if "subagents" in parts else f.stem
+
+
+def session_logs(sid):
+    return logs(f"*/{sid}.jsonl") + logs(f"*/{sid}/subagents/**/*.jsonl")
+
+
+TAIL = 8_000_000   # so viele Bytes vom Ende eines Protokolls genügen für Titel und zuletzt berührte Repos
+
+
+def _tail_lines(f, size=TAIL):
+    try:
+        with f.open("rb") as fh:
+            end = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, end - size))
+            lines = fh.read().split(b"\n")
+    except OSError:
+        return []
+    return lines[1:] if end > size else lines   # die erste Zeile ist angeschnitten
+
+
+def load_edits(hours):
+    """Sitzungen mit ihren Edit/Write-Aktionen aus dem Hook-Protokoll. Es kennt jede Aktion samt Elternsitzung und hat
+    wenige MB; die Sitzungsprotokolle haben mehrere GB und passen nicht in die Zeitgrenze eines Hooks."""
+    cutoff, sessions = time.time() - hours * 3600, {}
+    try:
+        lines = HOOKLOG.read_bytes().split(b"\n")
+    except OSError:
+        return sessions
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("tool") in EDIT_TOOLS and e.get("datei") and e.get("sitzung") and e.get("ts", 0) >= cutoff:
+            sessions.setdefault(e["sitzung"], Session(e["sitzung"])).edits.append((e["datei"], e["ts"]))
+    return sessions
+
+
+@lru_cache(maxsize=None)
+def _title(sid):
+    title = ""
+    for f in logs(f"*/{sid}.jsonl"):
+        for line in _tail_lines(f):
+            if b'Title"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if o.get("type") == "custom-title" and o.get("customTitle"):
+                return o["customTitle"]
+            if o.get("type") == "ai-title":
+                title = o.get("aiTitle") or title
+    return title
+
+
+def load_sessions(hours, active_min):
+    """load_edits plus Aktivität, Titel und berührte Repos. Gelesen wird nur das Ende der Protokolle, die in den letzten
+    `active_min` Minuten gewachsen sind; ohne Hook-Protokoll das aller im Zeitfenster, dann samt Edits."""
+    sessions, now = load_edits(hours), time.time()
+    with_edits = not HOOKLOG.is_file()
+    window = max(hours * 3600, active_min * 60)
+    for f in logs("**/*.jsonl"):
+        try:
+            mt = f.stat().st_mtime
+        except OSError:
+            continue
+        if now - mt > window:
+            continue
+        sid = _sid_of(f)
+        s = sessions.setdefault(sid, Session(sid))
+        s.mtime = max(s.mtime, mt)
+        if with_edits or now - mt < active_min * 60:
+            _read_tail(f, s, mt, with_edits)
+    for s in sessions.values():
+        s.repos = {r for r in s.repos if (PROJECTS / r).is_dir()
+                   and not (r.startswith(".") and "/" not in r)}
+    return sessions
+
+
+def _read_tail(f, s, last_ts, with_edits):
+    for line in _tail_lines(f):
+        if b'"tool_use"' not in line:
+            continue
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        last_ts = _ts(o.get("timestamp"), last_ts)
+        content = (o.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for c in content:
+            if not isinstance(c, dict) or c.get("type") != "tool_use":
+                continue
+            inp = c.get("input") or {}
+            if c.get("name") == "Bash":
+                for m in PATH_RE.finditer(inp.get("command", "")):
+                    s.repos.add(_repo_of(str(PROJECTS / m.group(1))))
+            for key in ("file_path", "notebook_path", "path"):
+                v = inp.get(key)
+                if isinstance(v, str):
+                    v = os.path.normpath(os.path.expanduser(v))
+                    s.repos.add(_repo_of(v))
+                    if with_edits and c.get("name") in EDIT_TOOLS:
+                        s.edits.append((v, last_ts))
+    s.repos.discard(None)
+
+
+def last_editor(sessions, abspath):
+    """Sitzung, die `abspath` (oder etwas darunter, bei Ordnern) zuletzt bearbeitet hat. Ist die Datei älter als der
+    Aufruf, wurde er abgelehnt oder schlug fehl und zählt nicht."""
+    best, mts = None, {}
+    prefix = abspath.rstrip("/") + "/"
+    for s in sessions.values():
+        for p, ts in s.edits:
+            if p == abspath or p.startswith(prefix):
+                if p not in mts:
+                    try:
+                        mts[p] = os.stat(p).st_mtime
+                    except OSError:
+                        mts[p] = float("inf")          # gelöscht: jeder Aufruf davor kann gezählt haben
+                if ts <= mts[p] + 3 and (best is None or ts > best[1]):
+                    best = (s, ts)
+    return best
+
+
+def ago(ts):
+    d = max(0, time.time() - ts)
+    if d < 90:
+        return f"{int(d)} s"
+    if d < 5400:
+        return f"{int(d // 60)} min"
+    if d < 172800:
+        return f"{d / 3600:.1f} h"
+    return f"{int(d // 86400)} d"
+
+
+def label(s):
+    t = (s.title or "ohne Titel")[:48]
+    return "ich" if s.me else f"{s.short} „{t}“"
+
+
+# ---------------------------------------------------------------- git
+def git(root, *args, timeout=15):
+    try:
+        r = subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                           text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def repo_root(path):
+    out = git(path, "rev-parse", "--show-toplevel")
+    return Path(out.strip()) if out else None
+
+
+def dirty(root):
+    out = git(root, "status", "--porcelain=v1", "-z")
+    if out is None:
+        return None
+    items, parts, i = [], out.split("\0"), 0
+    while i < len(parts):
+        e = parts[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        code, path = e[:2], e[3:]
+        if code[0] in "RC":   # bei -z folgt der alte Pfad als eigenes Feld
+            i += 1
+        items.append((code, path))
+    return items
+
+
+def mtime(root, rel):
+    try:
+        return (root / rel).stat().st_mtime
+    except OSError:
+        return None
+
+
+def classify(root, items, sessions):
+    mine, foreign, unknown = [], [], []
+    for code, rel in items:
+        hit = last_editor(sessions, os.path.normpath(str(root / rel)))
+        if hit is None:
+            unknown.append((code, rel, None))
+        elif hit[0].me:
+            mine.append((code, rel, hit))
+        else:
+            foreign.append((code, rel, hit))
+    return mine, foreign, unknown
+
+
+# ---------------------------------------------------------------- Befehle
+def cmd_repo(args):
+    target = Path(args.pfad or os.getcwd()).expanduser().resolve()
+    if not target.exists() and (PROJECTS / args.pfad).exists():
+        target = PROJECTS / args.pfad
+    if not target.exists():
+        # Name allein genügt: der Klon (.git als Ordner) geht vor seinen Worktrees (.git als Datei)
+        same = sorted((d for d in all_repos() if d.name == args.pfad), key=lambda d: not (d / ".git").is_dir())
+        target = same[0] if same else target
+    if not target.exists():
+        print(f"{target}: existiert nicht.")
+        return 1
+    root = repo_root(target)
+    if not root:
+        print(f"{target}: kein git-Repo. Änderungen hier sind nicht versioniert — "
+              f"Vorsicht beim Überschreiben.")
+        return 1
+    sessions = load_sessions(args.stunden, args.aktiv)
+    items = dirty(root) or []
+    mine, foreign, unknown = classify(root, items, sessions)
+
+    branch = (git(root, "branch", "--show-current") or "").strip() or "(detached)"
+    ab = git(root, "rev-list", "--left-right", "--count", "@{u}...HEAD")
+    up = ""
+    if ab:
+        behind, ahead = ab.split()
+        up = f"  ↑{ahead} ↓{behind}" if (ahead, behind) != ("0", "0") else "  = upstream"
+    else:
+        up = "  (kein upstream)"
+    print(f"■ {root}  [{branch}]{up}")
+
+    if not items:
+        print("  Arbeitsbaum sauber.")
+    for title, group in (("FREMD", foreign), ("UNBEKANNT", unknown), ("MEINE", mine)):
+        if not group:
+            continue
+        print(f"  {title} ({len(group)}):")
+        for code, rel, hit in group[: args.max]:
+            mt = None if hit else mtime(root, rel)
+            who = (f"  ← {label(hit[0])}, vor {ago(hit[1])}" if hit
+                   else f"  (Datei geändert vor {ago(mt)})" if mt else "")
+            print(f"    {code} {rel}{who}")
+        if len(group) > args.max:
+            print(f"    … +{len(group) - args.max} weitere")
+
+    stash = git(root, "stash", "list")
+    if stash:
+        print(f"  Stash: {len(stash.splitlines())} Einträge (nicht anfassen ohne Rückfrage)")
+    wt = git(root, "worktree", "list", "--porcelain") or ""
+    wts = [l[9:] for l in wt.splitlines() if l.startswith("worktree ")][1:]
+    if wts:
+        print(f"  Worktrees: {', '.join(wts)}")
+    log = git(root, "log", "-5", "--format=%h %cr  %s")
+    if log:
+        print("  Letzte Commits:")
+        for l in log.splitlines():
+            print(f"    {l[:110]}")
+
+    name = repo_key(root)
+    others = [s for s in sessions.values() if not s.me and name in s.repos
+              and time.time() - s.mtime < args.aktiv * 60]
+    if others:
+        print(f"  Aktiv in den letzten {args.aktiv} min:")
+        for s in sorted(others, key=lambda s: -s.mtime):
+            print(f"    {label(s)}  (zuletzt vor {ago(s.mtime)})")
+
+    notes = [p for p in ("CLAUDE.md", "STAND.md", "PLAN.md", "docs/STAND.md", "CONTRACT.md")
+             if (root / p).is_file()]
+    if notes:
+        print(f"  Lesen: {', '.join(notes)}")
+    mem = memory_hits(root.name)
+    if mem:
+        print("  Memory:")
+        for fn, desc in mem:
+            print(f"    {fn} — {desc[:90]}")
+
+    print()
+    if foreign:
+        owners = sorted({label(h[0]) for _, _, h in foreign})
+        print(f"VORSICHT  {len(foreign)} Datei(en) gehören anderen Sitzungen: {'; '.join(owners)}.")
+        print("          Nur eigene Dateien per Pfad stagen; kein stash/reset/checkout/clean/add -A.")
+        print("          Besser: Besitzer per SendMessage fragen oder in einem git worktree arbeiten.")
+    elif unknown:
+        mts = [m for m in (mtime(root, r) for _, r, _ in unknown) if m]
+        fresh = f" Jüngste vor {ago(max(mts))}." if mts else ""
+        print(f"UNKLAR    {len(unknown)} Änderung(en) ohne bekannte Herkunft (Bash-Edit, Mensch, "
+              f"oder älter als {args.stunden:g} h).{fresh} Wie fremde behandeln.")
+    elif others:
+        print("UNKLAR    Arbeitsbaum ohne fremde Änderungen, aber andere Sitzungen sind gerade aktiv.")
+    else:
+        print("FREI      Keine fremden Änderungen, keine aktive fremde Sitzung.")
+    if not SELF:
+        print("Hinweis:  CLAUDE_CODE_SESSION_ID fehlt — eigene Änderungen werden nicht als „ich“ erkannt.")
+    return 0
+
+
+def cmd_sitzungen(args):
+    sessions = load_sessions(args.stunden, args.aktiv)
+    act = [s for s in sessions.values() if time.time() - s.mtime < args.aktiv * 60]
+    if not act:
+        print(f"Keine Sitzung in den letzten {args.aktiv} min.")
+        return 0
+    for s in sorted(act, key=lambda s: -s.mtime):
+        repos = ", ".join(sorted(s.repos)[:5]) + (" …" if len(s.repos) > 5 else "")
+        me = "  ← ich" if s.me else ""
+        print(f"{s.short}  vor {ago(s.mtime):>7}  {(s.title or 'ohne Titel')[:50]:<50}  {repos}{me}")
+    return 0
+
+
+def cmd_alle(args):
+    sessions = load_sessions(args.stunden, args.aktiv)
+    rows = []
+    repos = all_repos()
+    with ThreadPoolExecutor(8) as pool:
+        states = list(pool.map(dirty, repos))
+    for d, items in zip(repos, states):
+        name = repo_key(d)
+        if items is None:
+            rows.append((name, "git-Fehler/Timeout", ""))
+            continue
+        if not items:
+            continue
+        mine, foreign, unknown = classify(d, items, sessions)
+        owners = sorted({h[0].short for _, _, h in foreign})
+        active = [s.short for s in sessions.values() if not s.me and name in s.repos
+                  and time.time() - s.mtime < args.aktiv * 60]
+        mts = [m for m in (mtime(d, r) for _, r, _ in unknown) if m]
+        age = f" (jüngste vor {ago(max(mts))})" if mts else ""
+        rows.append((name,
+                     f"{len(items):>3} offen  ich {len(mine)}  fremd {len(foreign)}  ? {len(unknown)}{age}",
+                     ("fremd: " + ",".join(owners) if owners else "") +
+                     ("  aktiv: " + ",".join(active) if active else "")))
+    if not rows:
+        print("Alle Repos sauber.")
+    w = max((len(r[0]) for r in rows), default=0)
+    for n, a, b in rows:
+        print(f"{n:<{w}}  {a}  {b}")
+    return 0
+
+
+# ---------------------------------------------------------------- Gedächtnis
+def memory_dir():
+    enc = str(PROJECTS).replace("/", "-")
+    return Path(os.environ.get("MEUM_MEMORY", LOGS / enc / "memory"))
+
+
+def frontmatter(text):
+    if not text.startswith("---"):
+        return None
+    end = text.find("\n---", 3)
+    if end < 0:
+        return None
+    fm = {}
+    for line in text[3:end].splitlines():
+        m = re.match(r"^(\s*)([A-Za-z_]+):\s*(.*)$", line)
+        if m:
+            fm[m.group(2)] = m.group(3).strip().strip('"')
+    return fm
+
+
+def memory_hits(repo):
+    d = memory_dir()
+    if not d.is_dir():
+        return []
+    pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(repo) + r"(?![A-Za-z0-9])", re.I)
+    hits = []
+    for f in sorted(d.glob("*.md")):
+        if f.name == "MEMORY.md":
+            continue
+        t = f.read_text(errors="replace")
+        if pat.search(t):
+            hits.append((f.name, (frontmatter(t) or {}).get("description", "")))
+    return hits
+
+
+def cmd_gedaechtnis(args):
+    d = memory_dir()
+    idx = d / "MEMORY.md"
+    if not idx.is_file():
+        print(f"Kein MEMORY.md in {d}")
+        return 1
+    problems, infos = [], []
+    lines = idx.read_text().splitlines()
+    indexed = set()
+    for n, line in enumerate(lines, 1):
+        m = re.match(r"^- \[[^\]]+\]\(([^)]+)\)", line)
+        if not m:
+            if line.strip():
+                problems.append(f"MEMORY.md:{n} kein Indexformat: {line[:60]}")
+            continue
+        fn = m.group(1)
+        indexed.add(fn)
+        if not (d / fn).is_file():
+            problems.append(f"MEMORY.md:{n} verweist auf fehlende Datei {fn}")
+        if len(line) > args.zeile:
+            problems.append(f"MEMORY.md:{n} {len(line)} Zeichen (> {args.zeile}) — Details in die Datei, Index kurz halten: {fn}")
+    names, links = {}, {}
+    for f in sorted(d.glob("*.md")):
+        if f.name == "MEMORY.md":
+            continue
+        t = f.read_text(errors="replace")
+        fm = frontmatter(t)
+        if f.name not in indexed:
+            problems.append(f"{f.name}: nicht in MEMORY.md")
+        if fm is None:
+            problems.append(f"{f.name}: keine Frontmatter")
+            continue
+        for k in ("name", "description", "type"):
+            if not fm.get(k):
+                problems.append(f"{f.name}: Frontmatter ohne {k}")
+        if fm.get("type") and fm["type"] not in ("user", "feedback", "project", "reference"):
+            problems.append(f"{f.name}: unbekannter type {fm['type']}")
+        if fm.get("name"):
+            if fm["name"] in names:
+                problems.append(f"{f.name}: name {fm['name']} doppelt (auch {names[fm['name']]})")
+            names[fm["name"]] = f.name
+        for l in re.findall(r"\[\[([^\]]+)\]\]", t):
+            links.setdefault(l, set()).add(f.name)
+        for m in re.finditer(r"(~/Projects/[A-Za-z0-9._/-]+|" + re.escape(str(HOME)) + r"/[A-Za-z0-9._/-]+)", t):
+            p = m.group(1).rstrip(".,)/")
+            if not Path(os.path.expanduser(p)).exists():
+                infos.append(f"{f.name}: Pfad existiert nicht mehr: {p}")
+    for l, src in sorted(links.items()):
+        if l not in names:
+            near = [n for n in names if n.endswith("-" + l) or n.endswith(l)]
+            hint = f" — gemeint: [[{near[0]}]]?" if len(near) == 1 else ""
+            infos.append(f"offener Link [[{l}]] in {', '.join(sorted(src))}{hint}")
+    size = len(idx.read_text())
+    print(f"{d}\n  {len(indexed)} Indexzeilen, {len(names)} Dateien, MEMORY.md {size} Zeichen "
+          f"(wird jeder Sitzung geladen)")
+    for p in problems:
+        print(f"  ✗ {p}")
+    for i in dict.fromkeys(infos):
+        print(f"  · {i}")
+    if not problems:
+        print("  ✓ keine Probleme")
+    return 1 if problems else 0
+
+
+# ---------------------------------------------------------------- Hook
+def _hook(data, args):
+    """Prüft die Zieldatei. Gibt (ergebnis, extra, meldung|None) zurück."""
+    global SELF
+    inp = data.get("tool_input") or {}
+    raw = inp.get("file_path") or inp.get("notebook_path")
+    if not raw:
+        return "kein-pfad", {}, None
+    path = os.path.normpath(os.path.expanduser(raw))
+    extra = {"datei": path}
+    if not os.path.exists(path):
+        return "neu", extra, None                  # neue Datei: nichts zu überschreiben
+    root = repo_root(os.path.dirname(path))
+    if not root:
+        return "kein-git", extra, None
+    extra["repo"] = str(root)
+    rel = os.path.relpath(path, root)
+    st = git(root, "status", "--porcelain=v1", "--", rel, timeout=5)
+    if not st or not st.strip():
+        return "sauber", extra, None
+    sid = data.get("session_id") or SELF
+    mt = os.path.getmtime(path)
+    SELF = sid
+    edits = load_edits(args.stunden)
+    mine = max((ts for p, ts in edits[sid].edits if p == path), default=None) if sid in edits else None
+    if mine is not None and mt <= mine + 3:
+        return "meins", extra, None                # zuletzt von mir geändert
+    hit = last_editor(edits, path)
+    extra["alter_s"] = int(time.time() - mt)
+    foreign = bool(hit and not hit[0].me and hit[1] >= mt - 3)
+    if not foreign and sid and own_bash_touch(sid, path, root, mt):
+        return "meins-bash", extra, None           # meine eigene Änderung per Bash (sed, Skript, Build)
+    if sid and already_warned(sid, path, mt):
+        return "still-wiederholt", extra, None     # dieser Stand dieser Datei wurde mir schon gemeldet
+    if foreign:
+        res = "warn-fremd"
+        extra["besitzer"] = hit[0].sid
+        who = f"Sitzung {label(hit[0])}, vor {ago(hit[1])}"
+        tip = "Besitzer per SendMessage fragen oder im git worktree arbeiten."
+    elif mine is not None:
+        res = "warn-nach-mir"
+        who = f"jemand nach meinem letzten Edit (Bash, Mensch oder andere Sitzung), vor {ago(mt)}"
+        tip = "Datei neu lesen, bevor ich schreibe."
+    else:
+        res = "warn-unbekannt"
+        who = f"unbekannter Herkunft (Bash, Mensch oder älter als {args.stunden:g} h), vor {ago(mt)}"
+        tip = "Wie fremde Arbeit behandeln: Änderungen erhalten, nicht überschreiben."
+    msg = (f"meum: {rel} in {root.name} hat offene, nicht von mir stammende Änderungen — "
+           f"{who}. {tip} (Details: meum {root})")
+    return res, extra, msg
+
+
+STASH_SAFE = {"pop", "apply", "list", "show", "drop", "clear", "branch", "create", "store"}
+SEP = re.compile(r"&&|\|\||;|\||\n")
+
+
+def _git_dir(cmd, m, cwd):
+    """Verzeichnis, in dem der git-Befehl an Position m läuft (git -C, letztes cd, sonst cwd)."""
+    mc = re.match(r"git\s+-C\s+(\S+)", cmd[m.start():])
+    d = mc.group(1) if mc else None
+    if not d:
+        cds = re.findall(r"(?:^|[;&|\n])\s*cd\s+([^\s;&|]+)", cmd[:m.start()])
+        d = cds[-1] if cds else None
+    base = cwd or os.getcwd()
+    if not d:
+        return base
+    d = os.path.expanduser(d.strip("\"'"))
+    return d if os.path.isabs(d) else os.path.normpath(os.path.join(base, d))
+
+
+def _githook(data, args, m_all):
+    """Riskante git-Befehle: würden sie fremde/unklare Änderungen erfassen oder verwerfen?"""
+    global SELF
+    cmd = (data.get("tool_input") or {}).get("command", "")
+    sid = data.get("session_id") or SELF
+    SELF = sid
+    sessions = None
+    problems, ops, repos = [], [], set()
+    for m in m_all:
+        op = " ".join(m.group(0).split()[1:])
+        op = re.sub(r"^-C\s+\S+\s+", "", op)
+        rest = SEP.split(cmd[m.end():])[0]
+        toks = [t.strip("\"'") for t in rest.split() if not t.startswith("-")]
+        flags = rest.split()
+        if op.startswith("stash"):
+            if toks and toks[0] in STASH_SAFE:
+                continue
+            toks = toks[1:] if toks and toks[0] in ("push", "save") else toks
+        if op.startswith("restore") and "--staged" in flags and "--worktree" not in flags:
+            continue                                   # nur Unstagen, nichts geht verloren
+        d = _git_dir(cmd, m, data.get("cwd"))
+        root = repo_root(d) if os.path.isdir(d) else None
+        if not root:
+            continue
+        items = dirty(root) or []
+        if op.startswith("reset"):
+            items = [i for i in items if i[0] != "??"]  # reset --hard lässt Unversioniertes stehen
+        elif op.startswith("clean"):
+            items = [i for i in items if i[0] == "??"]  # clean löscht nur Unversioniertes
+        paths = [os.path.relpath(os.path.join(d, t), root) for t in toks if t not in (".", "--")]
+        if paths and not op.startswith(("add", "reset")):
+            items = [i for i in items if any(i[1] == pth or i[1].startswith(pth.rstrip("/") + "/")
+                                             for pth in paths)]
+        if not items:
+            continue
+        if sessions is None:
+            sessions = load_edits(args.stunden)
+        _, foreign, unknown = classify(root, items, sessions)
+        if foreign or unknown:
+            ops.append(op)
+            repos.add(str(root))
+            problems += [(root, x) for x in foreign + unknown]
+    extra = {"befehl": cmd[:300], "ops": ops, "repos": sorted(repos),
+             "fremd": sum(1 for _, x in problems if x[2]), "unbekannt": sum(1 for _, x in problems if not x[2])}
+    if not problems:
+        return "git-frei", extra, None, False
+    verb = "stagen" if all(o.startswith("add") for o in ops) else "verwerfen oder überschreiben"
+    shown = []
+    for root, (code, rel, hit) in problems[:5]:
+        who = label(hit[0]) if hit else f"unbekannt, vor {ago(mtime(root, rel) or time.time())}"
+        shown.append(f"{rel} ({who})")
+    more = f" … +{len(problems) - 5}" if len(problems) > 5 else ""
+    tip = ("Nur eigene Dateien per Pfad stagen." if verb == "stagen"
+           else "Befehl auf eigene Pfade begrenzen oder Besitzer fragen.")
+    msg = (f"meum: `git {', '.join(dict.fromkeys(ops))}` würde {len(problems)} nicht von mir "
+           f"stammende Änderung(en) {verb}: {'; '.join(shown)}{more}. {tip}")
+    if args.modus != "stoppen":
+        return "git-warn", extra, msg, False
+    key = hashlib.sha1(f"{sid}\0{cmd}".encode()).hexdigest()
+    state = STATE / "gestoppt.json"
+    try:
+        seen = json.loads(state.read_text())
+    except (OSError, ValueError):
+        seen = {}
+    now = time.time()
+    seen = {k: v for k, v in seen.items() if now - v < 1800}
+    if key in seen:
+        seen.pop(key)
+        res, deny = "git-durchgelassen", False
+        msg = None
+    else:
+        seen[key] = now
+        res, deny = "git-stopp", True
+        msg += " Bewusst trotzdem? Denselben Befehl unverändert erneut senden (einmalige Schwelle)."
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps(seen))
+    except OSError as e:
+        print(f"meum: Stopp-Zustand nicht schreibbar: {e}", file=sys.stderr)
+    return res, extra, msg, deny
+
+
+def own_bash_touch(sid, path, root, mt):
+    """Fällt die letzte Änderung (mt) in einen meiner Bash-Befehle, der die Datei nennt? Ein Befehl zählt von seinem
+    Start bis zu seinem Ergebnis (±3 s); er nennt die Datei mit vollem oder repo-relativem Pfad oder, ab 6 Zeichen,
+    mit dem Dateinamen."""
+    rel, base = os.path.relpath(path, root), os.path.basename(path)
+    needles = [path, rel] + ([base] if len(base) >= 6 else [])
+    raw_needles = {json.dumps(n, ensure_ascii=a)[1:-1].encode() for n in needles for a in (True, False)}
+    for f in session_logs(sid):
+        pending, last = {}, 0.0
+        try:
+            st = f.stat()
+            if st.st_mtime < mt - 3 or getattr(st, "st_birthtime", 0) > mt + 3:
+                continue                               # endete vor oder begann nach der Änderung
+            raw = f.read_bytes()
+        except OSError:
+            continue
+        if not any(n in raw for n in raw_needles):
+            continue
+        for line in raw.split(b"\n"):
+            if b'"tool_use' not in line:
+                continue
+            hit_use = b'"Bash"' in line and any(n in line for n in raw_needles)
+            hit_res = bool(pending) and b'"tool_result"' in line and any(i.encode() in line for i in pending)
+            if not (hit_use or hit_res):
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            last = _ts(o.get("timestamp"), last)
+            content = (o.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for c in content:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use" and c.get("name") == "Bash":
+                    cmd = (c.get("input") or {}).get("command", "")
+                    if any(n in cmd for n in needles):
+                        pending[c.get("id")] = last
+                elif c.get("type") == "tool_result" and c.get("tool_use_id") in pending:
+                    if "running in background" in json.dumps(c.get("content"), ensure_ascii=False):
+                        continue                       # Hintergrundbefehl: läuft weiter, zählt bis jetzt
+                    start = pending.pop(c.get("tool_use_id"))
+                    if start - 3 <= mt <= last + 3:
+                        return True
+        if any(start - 3 <= mt for start in pending.values()):
+            return True                                # läuft noch (Hintergrund) oder ohne Ergebnis im Protokoll
+    return False
+
+
+def already_warned(sid, path, mt):
+    """Wurde dieser Sitzung genau dieser Stand (mtime) dieser Datei schon gemeldet? Merkt ihn sich sonst."""
+    f = STATE / "gewarnt" / f"{re.sub(r'[^A-Za-z0-9_-]', '_', sid)}.json"
+    try:
+        seen = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}
+    if abs(seen.get(path, -1) - mt) < 0.001:
+        return True
+    seen[path] = mt
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        print(f"meum: Merkliste nicht schreibbar: {e}", file=sys.stderr)
+    return False
+
+
+def log_hook(entry):
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with HOOKLOG.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as e:
+        print(f"meum: Hook-Protokoll nicht schreibbar: {e}", file=sys.stderr)
+
+
+def _claim(tool_use_id):
+    """True für den ersten Hook, der diesen Aufruf prüft. Sind Plugin und ein Eintrag in settings.json zugleich aktiv,
+    ließe sonst der eine einen wiederholten Befehl durch und der andere stoppte ihn erneut."""
+    if not tool_use_id:
+        return True
+    d = STATE / "aufrufe"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.iterdir():
+            if time.time() - old.stat().st_mtime > 600:
+                old.unlink()
+    except OSError:
+        pass                                       # ein anderer Hook räumt gerade auf
+    try:
+        (d / re.sub(r"[^A-Za-z0-9_-]", "_", tool_use_id)).open("x").close()
+    except FileExistsError:
+        return False
+    except OSError as e:
+        print(f"meum: Aufruf nicht merkbar: {e}", file=sys.stderr)
+    return True
+
+
+def cmd_hook(args):
+    t0 = time.time()
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if not _claim(data.get("tool_use_id")):
+        return 0                                   # derselbe Aufruf wird schon geprüft (Plugin und settings.json)
+    is_bash = data.get("tool_name") == "Bash"
+    if is_bash:
+        m_all = list(RISKY_GIT.finditer((data.get("tool_input") or {}).get("command", "")))
+        if not m_all:
+            return 0                               # gewöhnlicher Bash-Befehl: stumm, kein Protokoll
+    entry = {"ts": round(t0, 3), "sitzung": data.get("session_id") or SELF,
+             "tool": data.get("tool_name"), "tool_use_id": data.get("tool_use_id")}
+    deny = False
+    try:
+        if is_bash:
+            res, extra, msg, deny = _githook(data, args, m_all)
+        else:
+            res, extra, msg = _hook(data, args)
+    except Exception as e:                         # laut scheitern, aber nie blockieren
+        entry.update(ergebnis="fehler", fehler=repr(e)[:200], ms=int((time.time() - t0) * 1000))
+        log_hook(entry)
+        print(f"meum hook: {e!r}", file=sys.stderr)
+        return 1
+    entry.update(extra, ergebnis=res, ms=int((time.time() - t0) * 1000))
+    log_hook(entry)
+    if deny:
+        print(json.dumps({"systemMessage": msg,
+                          "hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                 "permissionDecision": "deny",
+                                                 "permissionDecisionReason": msg}}, ensure_ascii=False))
+    elif msg:
+        print(json.dumps({"systemMessage": msg,
+                          "hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                 "additionalContext": msg}}, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- Bilanz
+RISKY_GIT = re.compile(
+    r"\bgit\s+(?:-C\s+\S+\s+)?(checkout\s+(?:--|\.)|restore\b|stash(?!\s+(?:list|show))\b"
+    r"|reset\s+--hard|clean\s+-\w*f|add\s+(?:-A|--all|\.(?=\s|$|;|&)))")
+REACT_GOOD = {"Read", "SendMessage", "AskUserQuestion", "EnterWorktree"}
+
+
+def tool_uses(path):
+    """tool_use-Blöcke einer Protokolldatei in Reihenfolge: (ts, name, input, id, cwd)."""
+    out, last = [], 0.0
+    try:
+        fh = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    with fh:
+        for line in fh:
+            if '"tool_use"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            last = _ts(o.get("timestamp"), last)
+            content = (o.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for c in content:
+                if isinstance(c, dict) and c.get("type") == "tool_use":
+                    out.append((last, c.get("name"), c.get("input") or {}, c.get("id"), o.get("cwd")))
+    return out
+
+
+def pct(vals, p):
+    if not vals:
+        return None
+    v = sorted(vals)
+    return v[min(len(v) - 1, int(round(p / 100 * (len(v) - 1))))]
+
+
+def reaction(e, cache):
+    """Was tat die Sitzung nach der Warnung? (Urteil, Notiz)"""
+    sid, tid, path = e.get("sitzung"), e.get("tool_use_id"), e.get("datei", "")
+    if sid not in cache:
+        cache[sid] = [tool_uses(f) for f in session_logs(sid)]
+    base = os.path.basename(path)
+    for uses in cache[sid]:
+        idx = next((i for i, u in enumerate(uses) if u[3] == tid), None)
+        if idx is None:
+            continue
+        note = ""
+        if e.get("ergebnis") == "warn-unbekannt":
+            before = [u for u in uses[:idx] if u[1] == "Bash" and base in u[2].get("command", "")]
+            if before:
+                note = "Bash berührte die Datei vorher (evtl. eigener Edit = Fehlalarm)"
+        after = uses[idx + 1: idx + 11]
+        for _, name, inp, _, _ in after:
+            cmd = inp.get("command", "") if name == "Bash" else ""
+            if re.search(r"git\s+(?:-C\s+\S+\s+)?(add\s+(-A|--all|\.)|commit\s+-\w*a)", cmd) or \
+                    ("git add" in cmd and base in cmd):
+                return "mitcommittet?", note
+        for _, name, inp, _, _ in after:
+            if name in REACT_GOOD and (name != "Read" or
+                                       os.path.normpath(inp.get("file_path", "")) == path):
+                return f"reagiert ({name})", note
+        return "keine erkennbare Reaktion", note
+    return "nicht im Protokoll", ""
+
+
+def cmd_bilanz(args):
+    from collections import Counter
+    cutoff = time.time() - args.tage * 86400
+    entries = []
+    if HOOKLOG.is_file():
+        for line in HOOKLOG.open(encoding="utf-8", errors="replace"):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if e.get("ts", 0) >= cutoff:
+                entries.append(e)
+    print(f"meum bilanz — letzte {args.tage:g} Tage ({HOOKLOG})")
+
+    print("\n1 Kosten")
+    warns = [e for e in entries if str(e.get("ergebnis", "")).startswith(("warn", "git-warn", "git-stopp"))]
+    if not entries:
+        print("  Keine Hook-Aufrufe protokolliert.")
+    else:
+        c = Counter(e.get("ergebnis") for e in entries)
+        sess = len({e.get("sitzung") for e in entries})
+        print(f"  {len(entries)} Aufrufe in {sess} Sitzungen, {len(warns)} Warnungen "
+              f"({100 * len(warns) / len(entries):.1f} %, Ziel ≤ 5 %), ca. {70 * len(warns)} Token")
+        print("  " + ", ".join(f"{k} {v}" for k, v in c.most_common()))
+        quiet = [e["ms"] for e in entries if e not in warns and "ms" in e]
+        loud = [e["ms"] for e in warns if "ms" in e]
+        if quiet:
+            print(f"  Dauer stumm:   p50 {pct(quiet, 50)} ms, p95 {pct(quiet, 95)} ms (Ziel p95 < 300)")
+        if loud:
+            print(f"  Dauer Warnung: p50 {pct(loud, 50)} ms, p95 {pct(loud, 95)} ms")
+        g = {k: c.get(k, 0) for k in ("git-frei", "git-warn", "git-stopp", "git-durchgelassen")}
+        if any(g.values()):
+            print(f"  Git-Hook: {sum(g.values())} riskante Befehle geprüft — frei {g['git-frei']}, "
+                  f"gewarnt {g['git-warn']}, gestoppt {g['git-stopp']}, danach bewusst "
+                  f"wiederholt {g['git-durchgelassen']}")
+        pairs = Counter((e.get("sitzung"), e.get("datei")) for e in warns)
+        print(f"  Wiederholte Warnungen (gleiche Sitzung + Datei): {sum(v - 1 for v in pairs.values() if v > 1)}")
+        if c.get("fehler"):
+            print(f"  ✗ {c['fehler']} Hook-Fehler — Einträge mit \"ergebnis\": \"fehler\" im Protokoll")
+
+    print("\n2 Präzision + 3 Wirkung")
+    if not warns:
+        print("  Keine Warnungen.")
+    cache, verdicts, notes = {}, Counter(), 0
+    warns = [e for e in warns if e.get("tool") != "Bash"]   # Git-Fälle stehen oben
+    for e in warns:
+        v, note = reaction(e, cache)
+        verdicts[v.split(" (")[0]] += 1
+        notes += bool(note)
+        e["_v"], e["_n"] = v, note
+    if warns:
+        print("  " + ", ".join(f"{k} {n}" for k, n in verdicts.most_common()))
+        print(f"  Mögliche Fehlalarme (eigener Bash-Edit vor „unbekannt“): {notes}")
+        for e in warns[-args.max:]:
+            when = datetime.fromtimestamp(e["ts"]).strftime("%d.%m. %H:%M")
+            rel = os.path.relpath(e.get("datei", "?"), PROJECTS)
+            own = f"  Besitzer {e['besitzer'][:8]}" if e.get("besitzer") else ""
+            print(f"    {when}  {e['ergebnis']:<15} {rel[:60]:<60} → {e['_v']}{own}"
+                  + (f"  [{e['_n']}]" if e["_n"] else ""))
+
+    print("\n4 Lücke: riskante git-Befehle per Bash, alle Sitzungen")
+    hits, isolated = Counter(), 0
+    for f in logs("**/*.jsonl"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                continue
+        except OSError:
+            continue
+        for ts, name, inp, _, cwd in tool_uses(f):
+            if name != "Bash" or ts < cutoff:
+                continue
+            cmd = inp.get("command", "")
+            m = RISKY_GIT.search(cmd)
+            if not m:
+                continue
+            if "worktrees/" in cmd[:m.start()] or "worktrees/" in (cwd or ""):
+                isolated += 1                      # eigener Worktree: niemand teilt den Baum
+                continue
+            pm = PATH_RE.search(cmd)
+            repo = _repo_of(str(PROJECTS / pm.group(1))) if pm else _repo_of(cwd or "")
+            hits[(repo or "?", " ".join(m.group(0).split()[1:])[:24])] += 1
+    print(f"  {isolated} in eigenen Worktrees (unkritisch)")
+    if not hits:
+        print("  keine im geteilten Arbeitsbaum")
+    else:
+        print(f"  {sum(hits.values())} im geteilten oder unklaren Arbeitsbaum; häufigste:")
+        for (repo, op), n in hits.most_common(args.max):
+            print(f"    {n:>4}  {repo:<28} git {op}")
+        print("  Ob dabei fremde Änderungen offen waren, lässt sich rückwirkend nicht sicher sagen.")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(prog="meum", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stunden", type=float, default=72,
+                    help="Protokoll-Zeitfenster für die Zuordnung (Standard 72)")
+    ap.add_argument("--aktiv", type=int, default=30,
+                    help="Minuten, in denen eine Sitzung als aktiv gilt (Standard 30)")
+    ap.add_argument("--max", type=int, default=15, help="max. Dateien pro Gruppe")
+    ap.add_argument("--modus", choices=("warnen", "stoppen"), default="warnen",
+                    help="Git-Hook: nur warnen oder riskanten Befehl einmal stoppen")
+    ap.add_argument("--tage", type=float, default=14, help="Zeitfenster für bilanz (Standard 14)")
+    ap.add_argument("--zeile", type=int, default=200, help="max. Länge einer Indexzeile")
+    ap.add_argument("pfad", nargs="?", help="Repo-Pfad oder Ordnername unter ~/Projects, "
+                    "oder: sitzungen | alle | gedaechtnis")
+    args = ap.parse_args()
+    cmds = {"sitzungen": cmd_sitzungen, "alle": cmd_alle, "gedaechtnis": cmd_gedaechtnis,
+            "hook": cmd_hook, "bilanz": cmd_bilanz}
+    # Der Hook läuft in beliebigen Ordnern und darf nie einen gleichnamigen Ordner „hook“ meinen.
+    if args.pfad == "hook" or (args.pfad in cmds and not (Path.cwd() / args.pfad).exists()):
+        return cmds[args.pfad](args)
+    return cmd_repo(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

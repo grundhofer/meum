@@ -1,0 +1,8 @@
+{
+  "name": "meum",
+  "displayName": "meum",
+  "version": "1.0.0",
+  "description": "Wem gehört diese Änderung? Warnt vor fremder Arbeit in geteilten Repos und stoppt riskante git-Befehle einmal.",
+  "author": { "name": "grundhofer" },
+  "repository": "https://github.com/grundhofer/meum"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "meum",
+  "owner": { "name": "grundhofer" },
+  "plugins": [
+    {
+      "name": "meum",
+      "source": "./",
+      "description": "Wem gehört diese Änderung? Warnt vor fremder Arbeit in geteilten Repos und stoppt riskante git-Befehle einmal."
+    }
+  ]
+}
